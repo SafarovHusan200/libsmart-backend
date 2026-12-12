@@ -21,6 +21,9 @@ import json
 import face_recognition
 
 from django.contrib.auth import login
+import logging
+
+logger = logging.getLogger(__name__)
 
 
 NOT_VERIFIED_ERROR = "⛔ Hisobingiz tasdiqlanmagan. Emailga yuborilgan kod bilan tasdiqlang."
@@ -275,6 +278,7 @@ class FaceLoginAPIView(APIView):
             }, status=status.HTTP_200_OK)
             
         except Exception as e:
+            logger.exception("Face login xatosi")  # to'liq traceback server log'iga (journalctl)
             return Response(
                 {"error": f"Xato yuz berdi: {str(e)}"},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
