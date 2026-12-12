@@ -1,3 +1,5 @@
+import json
+
 from django.contrib.auth.models import AbstractBaseUser, PermissionsMixin, BaseUserManager
 from django.db import models
 from django.utils import timezone
@@ -38,6 +40,8 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     # Verification
     sms_code = models.CharField("Tasdiqlash kodi", max_length=6, blank=True, null=True)
+    sms_code_sent_at = models.DateTimeField("Kod yuborilgan vaqt", blank=True, null=True)
+    sms_code_attempts = models.PositiveSmallIntegerField("Kodni kiritish urinishlari", default=0)
     is_verified = models.BooleanField("Tasdiqlangan", default=False)
 
     USERNAME_FIELD = 'phone'
@@ -69,6 +73,30 @@ class Customer(models.Model):
 
     def __str__(self):
         return f"{self.user.full_name} - Customer"
+
+    @staticmethod
+    def parse_interests(value):
+        """Qiziqishlarni ro'yxat sifatida qaytaradi.
+
+        Bazada JSON ('["fizika", "tarix"]') yoki eski vergulli format
+        ('fizika, tarix') bo'lishi mumkin — ikkalasi ham qo'llab-quvvatlanadi.
+        """
+        if not value:
+            return []
+        if isinstance(value, (list, tuple)):
+            items = value
+        else:
+            text = str(value).strip()
+            try:
+                decoded = json.loads(text)
+                items = decoded if isinstance(decoded, list) else [decoded]
+            except (ValueError, TypeError):
+                items = text.split(",")
+        return [str(item).strip() for item in items if str(item).strip()]
+
+    @property
+    def interest_list(self):
+        return self.parse_interests(self.interests)
 
     class Meta:
         verbose_name = "Mijoz"

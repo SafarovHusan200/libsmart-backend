@@ -4,7 +4,8 @@ from .views import (
     VerifyCodeAPIView,
     PasswordResetRequestAPIView,
     PasswordResetConfirmAPIView, LoginWithPhoneAPIView, FaceLoginAPIView, CustomerProfileAPIView, NotificationListAPIView,
-    CustomerProfileUpdateAPIView, LoginWithPhoneAdminAPIView, NotificationReadAPIView
+    CustomerProfileUpdateAPIView, LoginWithPhoneAdminAPIView, NotificationReadAPIView,
+    ResendCodeAPIView,
 )
 from  app_book.views import  DownloadedBooksAPIView
 from rest_framework_simplejwt.views import (
@@ -15,6 +16,7 @@ from .VIEW.searchview    import SearchHistoryListAPIView
 urlpatterns = [
     path('customer/register/', RegisterAPIView.as_view()),
     path('customer/verify/', VerifyCodeAPIView.as_view()),
+    path('customer/verify/resend/', ResendCodeAPIView.as_view()),
     path('customer/reset-password/request/', PasswordResetRequestAPIView.as_view()),
     path('customer/reset-password/confirm/', PasswordResetConfirmAPIView.as_view()),
     path('customer/login/', LoginWithPhoneAPIView.as_view()),

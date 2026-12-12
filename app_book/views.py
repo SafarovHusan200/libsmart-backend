@@ -10,9 +10,8 @@ from app_user.models import Customer,  Notification
 from django.db.models import Avg, Q
 from .pagination import  BookPagination
 from django.http import FileResponse, Http404
-from rest_framework.views import APIView
 from rest_framework.permissions import AllowAny
-from rest_framework.response import Response
+from app_user.permissions import IsLibraryStaff
 
 class CategoryBookListAPIView(APIView):
     def get(self, request):
@@ -22,7 +21,7 @@ class CategoryBookListAPIView(APIView):
 
 
 class CategoryBookCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsLibraryStaff]
 
     def post(self, request):
         serializer = CategoryBookSerializer(data=request.data)
@@ -33,6 +32,8 @@ class CategoryBookCreateAPIView(APIView):
 
 
 class CategoryBookUpdateAPIView(APIView):
+    permission_classes = [IsLibraryStaff]
+
     def put(self, request, pk):
         category = get_object_or_404(CategoryBook, pk=pk)
         serializer = CategoryBookSerializer(category, data=request.data)
@@ -43,6 +44,8 @@ class CategoryBookUpdateAPIView(APIView):
 
 
 class CategoryBookDeleteAPIView(APIView):
+    permission_classes = [IsLibraryStaff]
+
     def delete(self, request, pk):
         category = get_object_or_404(CategoryBook, pk=pk)
         category.delete()
@@ -59,7 +62,7 @@ class BookListAPIView(APIView):
 
 
 class BookCreateAPIView(APIView):
-    permission_classes = [IsAuthenticated]
+    permission_classes = [IsLibraryStaff]
 
     def post(self, request):
         serializer = BookSerializer(data=request.data)
@@ -67,12 +70,12 @@ class BookCreateAPIView(APIView):
             book = serializer.save()
 
             # 🔔 Yangi kitob haqida barcha mijozlarga bildirishnoma yaratamiz
-            customers = Customer.objects.all()
-            for customer in customers:
-                Notification.objects.create(
-                    customer=customer,
-                    message=f"Yangi kitob qo‘shildi: {book.title_uz}"
-                )
+            message = f"Yangi kitob qo‘shildi: {book.title_uz}"
+            Notification.objects.bulk_create(
+                [Notification(customer_id=cid, message=message)
+                 for cid in Customer.objects.values_list("id", flat=True)],
+                batch_size=1000,
+            )
 
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -81,6 +84,7 @@ class BookCreateAPIView(APIView):
 from rest_framework.parsers import MultiPartParser, FormParser
 
 class BookUpdateAPIView(APIView):
+    permission_classes = [IsLibraryStaff]
     parser_classes = (MultiPartParser, FormParser)
 
     def patch(self, request, pk):
@@ -92,6 +96,8 @@ class BookUpdateAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
 class BookDeleteAPIView(APIView):
+    permission_classes = [IsLibraryStaff]
+
     def delete(self, request, pk):
         book = get_object_or_404(Book, pk=pk)
         book.delete()
@@ -105,7 +111,7 @@ class RandomBookListAPIView(APIView):
         user = request.user
         try:
             customer = user.customer_profile
-            interests = customer.interests
+            interest_list = customer.interest_list
         except Customer.DoesNotExist:
             # Agar profil yo'q bo‘lsa, random kitoblar chiqariladi
             books = list(Book.objects.all())
@@ -113,8 +119,7 @@ class RandomBookListAPIView(APIView):
             serializer = BookSerializer(random_books, many=True)
             return Response(serializer.data)
 
-        if interests:
-            interest_list = [interest.strip() for interest in interests.split(',')]
+        if interest_list:
             query = Q()
             for interest in interest_list:
                 query |= Q(relation__icontains=interest)
@@ -135,7 +140,6 @@ class RandomBookListAPIView(APIView):
         serializer = BookSerializer(selected_books, many=True)
         return Response(serializer.data)
     
-from random import sample
 class BookDetailAPIView(APIView):
     def get(self, request, pk):
         book = get_object_or_404(Book, pk=pk)
@@ -217,8 +221,46 @@ class BookRatingCreateAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
 from django.utils import timezone
-from .uztranslit import UzTranslit 
-import requests
+from .uztranslit import UzTranslit
+from .external import get_external_books
+
+
+class CombinedBookList:
+    """Mahalliy queryset + tashqi ro'yxatni bitta "virtual ro'yxat" sifatida ko'rsatadi.
+
+    Paginator faqat kerakli bo'lakni so'raydi, shuning uchun barcha kitoblar
+    xotiraga yuklanmaydi va serializatsiya qilinmaydi.
+    """
+
+    def __init__(self, local_books, external_items):
+        self.local_books = local_books
+        self.external_items = external_items
+        self._local_count = None
+
+    @property
+    def local_count(self):
+        if self._local_count is None:
+            lb = self.local_books
+            self._local_count = len(lb) if isinstance(lb, list) else lb.count()
+        return self._local_count
+
+    def __len__(self):
+        return self.local_count + len(self.external_items)
+
+    def __getitem__(self, index):
+        if not isinstance(index, slice):
+            raise TypeError("Faqat slice qo'llab-quvvatlanadi")
+        start, stop, _ = index.indices(len(self))
+        result = []
+        if start < self.local_count:
+            local_slice = self.local_books[start:min(stop, self.local_count)]
+            result.extend(BookListSerializer(local_slice, many=True).data)
+        ext_start = max(start - self.local_count, 0)
+        ext_stop = max(stop - self.local_count, 0)
+        result.extend(self.external_items[ext_start:ext_stop])
+        return result
+
+
 class AllBookListAPIView(APIView):
     permission_classes = []  # Allow public access
 
@@ -269,37 +311,24 @@ class AllBookListAPIView(APIView):
         else:
             books = books.order_by('-id')
 
-        # 🔹 Mahalliy bazadagi natijalar
-        serializer = BookListSerializer(books, many=True)
-        local_data = serializer.data
+        # 2️⃣ Tashqi API'dan ma’lumot (keshlangan — har so'rovda tashqi API kutilmaydi)
+        external_data = get_external_books()
+        if search:
+            search_lower = search.lower()
+            # Qidiruvni tashqi ma’lumotlarda ham bajarish
+            external_data = [
+                item for item in external_data
+                if search_lower in " ".join([
+                    str(item.get("title_uz", "")),
+                    str(item.get("creator_uz", "")),
+                    str(item.get("subject_uz", "")),
+                    str(item.get("description_uz", "")),
+                ]).lower()
+            ]
 
-        # 2️⃣ Tashqi API'dan ma’lumot olish
-        external_data = []
-        try:
-            response = requests.get("https://api.miku.uz/convert/all", timeout=10)
-            if response.status_code == 200:
-                api_data = response.json().get("data", [])
-                if search:
-                    search_lower = search.lower()
-                    # Qidiruvni tashqi ma’lumotlarda ham bajarish
-                    for item in api_data:
-                        text = " ".join([
-                            str(item.get("title_uz", "")),
-                            str(item.get("creator_uz", "")),
-                            str(item.get("subject_uz", "")),
-                            str(item.get("description_uz", "")),
-                        ]).lower()
-                        if search_lower in text:
-                            external_data.append(item)
-                else:
-                    external_data = api_data
-        except Exception as e:
-            print(f"Tashqi API xatolik: {e}")
-
-        # 🔹 Ikkala manba birlashtirish
-        combined_data = list(local_data) + list(external_data)
-
-        # Sahifalash
+        # 🔹 Ikkala manba birlashtiriladi (avval mahalliy, keyin tashqi) va sahifalanadi.
+        # Faqat joriy sahifadagi kitoblar bazadan olinadi va serializatsiya qilinadi.
+        combined_data = CombinedBookList(books, external_data)
         paginator = BookPagination()
         page = paginator.paginate_queryset(combined_data, request)
         return paginator.get_paginated_response(page)
@@ -431,58 +460,126 @@ class DownloadedBooksAPIView(APIView):
 
 
 
-import fitz  # PyMuPDF
-from django.http import JsonResponse
 import concurrent.futures
+import json
+import logging
+import os
 import re
+
+import fitz  # PyMuPDF
+from django.conf import settings
+from django.http import JsonResponse
+
+logger = logging.getLogger(__name__)
+
+
 class BookSearchLargeTextAPIView(APIView):
+    """Kitoblar (PDF) ichidan matn qidirish.
+
+    PDF matni birinchi marta ajratib olinadi va MEDIA_ROOT/book_text_cache/ ga
+    saqlanadi; keyingi qidiruvlar PDF'ni qayta ochmaydi. Fayl almashtirilsa
+    (hajmi yoki vaqti o'zgarsa) kesh avtomatik yangilanadi.
+    """
+    throttle_scope = "heavy_search"
+
+    MIN_QUERY_LENGTH = 3
+    MAX_QUERY_LENGTH = 200
+    MAX_MATCHES_PER_BOOK = 20
+    MAX_RESULTS = 50
+    MAX_WORKERS = 4
+    CACHE_DIR_NAME = "book_text_cache"
+
     def post(self, request):
-        query = request.data.get('matn', '').strip().lower()
-        
+        query = str(request.data.get('matn', '')).strip().lower()
+
         if not query:
             return JsonResponse({"error": "Qidirish matni kerak"}, status=400)
-        
-        # Pre-compile regex pattern for case-insensitive search
+        if len(query) < self.MIN_QUERY_LENGTH:
+            return JsonResponse({"error": f"Qidirish matni kamida {self.MIN_QUERY_LENGTH} ta belgidan iborat bo‘lishi kerak"}, status=400)
+        if len(query) > self.MAX_QUERY_LENGTH:
+            return JsonResponse({"error": f"Qidirish matni {self.MAX_QUERY_LENGTH} ta belgidan oshmasligi kerak"}, status=400)
+
         pattern = re.compile(re.escape(query), re.IGNORECASE)
-        
-        # Get all books with PDF files (only necessary fields)
+
         books = Book.objects.filter(
             Q(file__isnull=False) & ~Q(file="")
-        ).only('id', 'title', 'creator', 'file')
-        
-        # Use ThreadPoolExecutor for parallel processing
-        with concurrent.futures.ThreadPoolExecutor() as executor:
-            futures = [executor.submit(self.process_book, book, pattern) for book in books]
-            results = [future.result() for future in concurrent.futures.as_completed(futures) if future.result()]
-        
+        ).only('id', 'title', 'creator', 'file').order_by('id')
+
+        results = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as executor:
+            futures = {executor.submit(self.process_book, book, pattern): book.id for book in books}
+            for future in concurrent.futures.as_completed(futures):
+                result = future.result()
+                if result:
+                    results.append(result)
+
+        results.sort(key=lambda r: r["id"])
+        results = results[:self.MAX_RESULTS]
         return JsonResponse({"count": len(results), "results": results})
-    
+
+    # --- PDF matni keshi ---
+    def _cache_path(self, book, file_path):
+        stat = os.stat(file_path)
+        cache_dir = os.path.join(settings.MEDIA_ROOT, self.CACHE_DIR_NAME)
+        os.makedirs(cache_dir, exist_ok=True)
+        return os.path.join(cache_dir, f"{book.id}_{int(stat.st_mtime)}_{stat.st_size}.json")
+
+    def get_pages_text(self, book):
+        file_path = book.file.path
+        if not file_path.lower().endswith(".pdf"):
+            return []
+
+        cache_path = self._cache_path(book, file_path)
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, encoding="utf-8") as f:
+                    return json.load(f)
+            except (OSError, ValueError):
+                pass  # buzilgan kesh — qayta yaratamiz
+
+        with fitz.open(file_path) as doc:
+            pages = [doc.load_page(i).get_text("text") for i in range(len(doc))]
+
+        # Eski kesh fayllarini o'chirish va yangisini atomik yozish
+        prefix = f"{book.id}_"
+        cache_dir = os.path.dirname(cache_path)
+        for name in os.listdir(cache_dir):
+            if name.startswith(prefix) and os.path.join(cache_dir, name) != cache_path:
+                try:
+                    os.remove(os.path.join(cache_dir, name))
+                except OSError:
+                    pass
+        tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(pages, f, ensure_ascii=False)
+        os.replace(tmp_path, cache_path)
+        return pages
+
     def process_book(self, book, pattern):
         try:
-            with fitz.open(book.file.path) as doc:
-                matches = []
-                for page_num in range(len(doc)):
-                    page = doc.load_page(page_num)
-                    text = page.get_text("text")
-                    
-                    # Use regex to find all matches
-                    for match in pattern.finditer(text):
-                        matches.append({
-                            "page": page_num + 1,
-                            "snippet": self.get_snippet(text, match.start(), match.end())
-                        })
-                
-                if matches:
-                    return {
-                        "id": book.id,
-                        "title": book.title,
-                        "creator": book.creator,
-                        "matches": matches
-                    }
+            matches = []
+            for page_num, text in enumerate(self.get_pages_text(book), start=1):
+                for match in pattern.finditer(text):
+                    matches.append({
+                        "page": page_num,
+                        "snippet": self.get_snippet(text, match.start(), match.end())
+                    })
+                    if len(matches) >= self.MAX_MATCHES_PER_BOOK:
+                        break
+                if len(matches) >= self.MAX_MATCHES_PER_BOOK:
+                    break
+
+            if matches:
+                return {
+                    "id": book.id,
+                    "title": book.title,
+                    "creator": book.creator,
+                    "matches": matches
+                }
         except Exception as e:
-            print(f"Xato: {book.title} - {e}")
+            logger.warning("PDF qidiruv xato: %s - %s", book.title, e)
         return None
-    
+
     def get_snippet(self, text, start_idx, end_idx, context_length=120):
         """Get context around the match"""
         start = max(start_idx - context_length // 2, 0)

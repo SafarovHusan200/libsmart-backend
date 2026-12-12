@@ -8,8 +8,16 @@ import datetime
 from jose import jwt
 from jose.exceptions import JWTError
 from uztranslit import UzTranslit
+import os
+from pathlib import Path
+
+try:
+    from dotenv import load_dotenv
+    load_dotenv(Path(__file__).resolve().parent / ".env")
+except ImportError:
+    pass
 # 🔐 JWT konfiguratsiya
-JWT_SECRET_KEY = 'django-insecure-&1kh%#40cdf1gcnv8ejh2k8gy0m3n*m-^1-7)(uo)o=6&3)1p7' # ⛔ bu joyga Django'dagi settings.SECRET_KEY ni yozing
+JWT_SECRET_KEY = os.environ["DJANGO_SECRET_KEY"]  # Django bilan bir xil kalit (.env)
 JWT_ALGORITHM = "HS256"
 
 app = FastAPI()
@@ -25,11 +33,11 @@ app.add_middleware(
 
 # ✅ Postgres sozlamasi
 DATABASE_CONFIG = {
-    'user': 'libsmartuser',
-    'password': 'libSmart1234',
-    'database': 'libsmart',
-    'host': 'localhost',
-    'port': 5432
+    'user': os.environ.get('DB_USER', 'libsmartuser'),
+    'password': os.environ['DB_PASSWORD'],
+    'database': os.environ.get('DB_NAME', 'libsmart'),
+    'host': os.environ.get('DB_HOST', 'localhost'),
+    'port': int(os.environ.get('DB_PORT', 5432))
 }
 
 # 📚 Kitob modeli

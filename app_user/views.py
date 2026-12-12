@@ -6,10 +6,9 @@ from .serializers import (
     VerifyCodeSerializer,
     PasswordResetRequestSerializer,
     PasswordResetConfirmSerializer, CustomerProfileSerializer, NotificationSerializer,
-    CustomerSerializer
+    CustomerSerializer, ResendCodeSerializer
 )
 from django.contrib.auth import authenticate
-from rest_framework.authtoken.models import Token
 from rest_framework.permissions import IsAuthenticated
 from PIL import Image
 import numpy as np
@@ -23,7 +22,16 @@ import face_recognition
 
 from django.contrib.auth import login
 
-class RegisterAPIView(APIView):
+
+NOT_VERIFIED_ERROR = "⛔ Hisobingiz tasdiqlanmagan. Emailga yuborilgan kod bilan tasdiqlang."
+
+
+class AuthThrottleMixin:
+    """Login/kod endpointlari uchun so'rovlar sonini cheklash (brute-force himoyasi)."""
+    throttle_scope = "auth"
+
+
+class RegisterAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
         if serializer.is_valid():
@@ -31,21 +39,28 @@ class RegisterAPIView(APIView):
             return Response({"message": "Ro‘yxatdan o‘tildi. Email orqali kod yuborildi."}, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-class VerifyCodeAPIView(APIView):
+class VerifyCodeAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         serializer = VerifyCodeSerializer(data=request.data)
         if serializer.is_valid():
             return Response(serializer.validated_data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-class PasswordResetRequestAPIView(APIView):
+class ResendCodeAPIView(AuthThrottleMixin, APIView):
+    def post(self, request):
+        serializer = ResendCodeSerializer(data=request.data)
+        if serializer.is_valid():
+            return Response(serializer.validated_data, status=status.HTTP_200_OK)
+        return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+class PasswordResetRequestAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         serializer = PasswordResetRequestSerializer(data=request.data)
         if serializer.is_valid():
             return Response(serializer.validated_data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
-class PasswordResetConfirmAPIView(APIView):
+class PasswordResetConfirmAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         serializer = PasswordResetConfirmSerializer(data=request.data)
         if serializer.is_valid():
@@ -56,13 +71,16 @@ class PasswordResetConfirmAPIView(APIView):
 
 
 
-class LoginWithPhoneAPIView(APIView):
+class LoginWithPhoneAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         phone = request.data.get('phone')
         password = request.data.get('password')
 
         user = authenticate(request, phone=phone, password=password)
         if user is not None:
+            if user.role == 'customer' and not user.is_verified:
+                return Response({'error': NOT_VERIFIED_ERROR, 'code': 'not_verified'},
+                                status=status.HTTP_403_FORBIDDEN)
             # JWT tokenlar yaratish
             refresh = RefreshToken.for_user(user)
             access_token = refresh.access_token
@@ -84,7 +102,7 @@ class LoginWithPhoneAPIView(APIView):
             status=status.HTTP_400_BAD_REQUEST
         )
 
-class LoginWithPhoneAdminAPIView(APIView):
+class LoginWithPhoneAdminAPIView(AuthThrottleMixin, APIView):
     def post(self, request):
         phone = request.data.get('phone')
         password = request.data.get('password')
@@ -120,19 +138,24 @@ class LoginWithPhoneAdminAPIView(APIView):
 import re
 
 import cv2
-import numpy as np
 
 
 class FaceLoginAPIView(APIView):
+    throttle_scope = "face_login"
+
+    # Telefon bilan (1:1) solishtirishda yuzlar orasidagi maksimal masofa
+    MATCH_THRESHOLD = 0.6
+    # Telefonsiz (barcha mijozlar orasidan, 1:N) qidirishda qattiqroq chegara
+    SEARCH_THRESHOLD = 0.5
+    # 1:N da eng yaxshi va ikkinchi nomzod orasidagi minimal farq (aks holda — noaniq)
+    SEARCH_MARGIN = 0.05
+
     def post(self, request):
         # Faqat 1 ta rasm qabul qilamiz
         phone = request.data.get("phone")
         image_base64 = request.data.get("image_base64")
-        liveness_required = request.data.get("liveness", True)
         if isinstance(phone, str):
             phone = phone.strip() or None
-        if isinstance(liveness_required, str):
-            liveness_required = liveness_required.strip().lower() not in ("false", "0", "no")
 
         if not image_base64:
             return Response(
@@ -169,8 +192,9 @@ class FaceLoginAPIView(APIView):
             
             unknown_encoding = face_encodings[0]
             
-            # 3. Liveness tekshiruvi (oddiy versiya)
-            if liveness_required and not self.check_liveness(img):
+            # 3. Liveness tekshiruvi (oddiy versiya) — har doim majburiy,
+            # mijoz uni so'rov parametri orqali o'chira olmaydi
+            if not self.check_liveness(img):
                 return Response(
                     {"error": "Hayotiy belgilar aniqlanmadi"},
                     status=status.HTTP_400_BAD_REQUEST
@@ -219,7 +243,13 @@ class FaceLoginAPIView(APIView):
                         status=status.HTTP_401_UNAUTHORIZED
                     )
                 user = customer.user
-            
+
+            if not user.is_active:
+                return Response({"error": "Foydalanuvchi faol emas"}, status=status.HTTP_403_FORBIDDEN)
+            if not user.is_verified:
+                return Response({"error": NOT_VERIFIED_ERROR, "code": "not_verified"},
+                                status=status.HTTP_403_FORBIDDEN)
+
             # 5. Login qilish va JWT token yaratish
             login(request, user)
             refresh = RefreshToken.for_user(user)
@@ -294,8 +324,7 @@ class FaceLoginAPIView(APIView):
             if known_encoding is None:
                 return False
             distance = face_recognition.face_distance([known_encoding], unknown_encoding)[0]
-            # 0.6 - standart masofa, loyihangizga qarab o'zgartirishingiz mumkin
-            return distance < 0.6
+            return distance < self.MATCH_THRESHOLD
         except Exception as e:
             print(f"Xato customer {customer.id}: {str(e)}")
             return False
@@ -325,22 +354,34 @@ class FaceLoginAPIView(APIView):
 
     def find_best_match(self, unknown_encoding):
         best_customer = None
-        best_distance = 1.0
-        customers = Customer.objects.select_related("user").exclude(face_encoding__isnull=True).exclude(face_encoding="")
+        best_distance = float("inf")
+        second_distance = float("inf")
+        customers = (
+            Customer.objects.select_related("user")
+            .filter(user__role="customer", user__is_active=True)
+            .exclude(face_encoding__isnull=True).exclude(face_encoding="")
+        )
         for customer in customers:
             known_encoding = self.parse_face_encoding(customer.face_encoding)
             if known_encoding is None:
                 continue
             try:
-                distance = face_recognition.face_distance([known_encoding], unknown_encoding)[0]
+                distance = float(face_recognition.face_distance([known_encoding], unknown_encoding)[0])
             except Exception:
                 continue
             if distance < best_distance:
+                second_distance = best_distance
                 best_distance = distance
                 best_customer = customer
-        if best_customer and best_distance < 0.6:
-            return best_customer
-        return None
+            elif distance < second_distance:
+                second_distance = distance
+
+        if best_customer is None or best_distance >= self.SEARCH_THRESHOLD:
+            return None
+        # Ikki odam bir-biriga juda yaqin chiqsa — xato odamni kiritib yubormaslik uchun rad etamiz
+        if second_distance - best_distance < self.SEARCH_MARGIN:
+            return None
+        return best_customer
 
 
 

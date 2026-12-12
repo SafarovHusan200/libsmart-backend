@@ -12,20 +12,45 @@ https://docs.djangoproject.com/en/5.2/ref/settings/
 import os
 from pathlib import Path
 
+from django.core.exceptions import ImproperlyConfigured
+
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Maxfiy sozlamalar backend/.env faylidan o'qiladi (namuna: .env.example).
+# .env git'ga qo'shilmaydi.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(BASE_DIR / '.env')
+except ImportError:  # python-dotenv o'rnatilmagan bo'lsa — faqat muhit o'zgaruvchilari
+    pass
+
+
+def env(name, default=None, required=False):
+    value = os.environ.get(name, default)
+    if required and not value:
+        raise ImproperlyConfigured(f"{name} muhit o'zgaruvchisi (.env) o'rnatilmagan.")
+    return value
+
+
+def env_bool(name, default=False):
+    return str(env(name, str(default))).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def env_list(name, default=''):
+    return [item.strip() for item in env(name, default).split(',') if item.strip()]
 
 
 # Quick-start development settings - unsuitable for production
 # See https://docs.djangoproject.com/en/5.2/howto/deployment/checklist/
 
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = 'django-insecure-&1kh%#40cdf1gcnv8ejh2k8gy0m3n*m-^1-7)(uo)o=6&3)1p7'
+SECRET_KEY = env('DJANGO_SECRET_KEY', required=True)
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = True
+DEBUG = env_bool('DJANGO_DEBUG', False)
 
-ALLOWED_HOSTS = ["*"]
+ALLOWED_HOSTS = env_list('DJANGO_ALLOWED_HOSTS', 'localhost,127.0.0.1')
 
 
 # Application definition
@@ -60,12 +85,13 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
-CSRF_TRUSTED_ORIGINS = [
-    "https://api.jetmind.uz",  # https bilan yozing
-]
+CSRF_TRUSTED_ORIGINS = env_list('DJANGO_CSRF_TRUSTED_ORIGINS', '')  # https:// bilan yozing
 
 ROOT_URLCONF = 'config.urls'
-CORS_ALLOW_ALL_ORIGINS = True
+# Frontend domenlari: CORS_ALLOWED_ORIGINS=https://libsmart.uz,https://www.libsmart.uz
+# Ro'yxat bo'sh bo'lsa — hamma domenlarga ruxsat (avvalgi xatti-harakat).
+CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', '')
+CORS_ALLOW_ALL_ORIGINS = not CORS_ALLOWED_ORIGINS
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
@@ -83,18 +109,23 @@ TEMPLATES = [
 
 WSGI_APPLICATION = 'config.wsgi.application'
 REST_FRAMEWORK = {
-    'DEFAULT_AUTHENTICATION_CLASSES': [
-        'rest_framework.authentication.SessionAuthentication',
-        'rest_framework.authentication.BasicAuthentication',
-        # yoki TokenAuthentication, JWT token authentication qo‘shishingiz mumkin
-    ],
-    'DEFAULT_PERMISSION_CLASSES': [
-        'rest_framework.permissions.AllowAny',
-        # yoki IsAuthenticated, IsAdminUser kabi
-    ],
+    # Avval bu yerda DEFAULT_AUTHENTICATION_CLASSES ikki marta yozilgan edi va amalda
+    # faqat oxirgisi (JWT) ishlardi — shu xatti-harakat saqlandi.
     'DEFAULT_AUTHENTICATION_CLASSES': (
         'rest_framework_simplejwt.authentication.JWTAuthentication',
     ),
+    'DEFAULT_PERMISSION_CLASSES': [
+        'rest_framework.permissions.AllowAny',
+    ],
+    # Login / kod endpointlari uchun brute-force himoyasi (view'larda throttle_scope)
+    'DEFAULT_THROTTLE_CLASSES': [
+        'rest_framework.throttling.ScopedRateThrottle',
+    ],
+    'DEFAULT_THROTTLE_RATES': {
+        'auth': '10/min',
+        'face_login': '30/min',
+        'heavy_search': '10/min',
+    },
 }
 
 # Database
@@ -104,11 +135,11 @@ REST_FRAMEWORK = {
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.postgresql',
-        'NAME': 'libsmart',
-        'USER': 'libsmartuser',
-        'PASSWORD': 'libSmart1234',
-        'HOST': 'localhost',
-        'PORT': '5432',
+        'NAME': env('DB_NAME', 'libsmart'),
+        'USER': env('DB_USER', 'libsmartuser'),
+        'PASSWORD': env('DB_PASSWORD', required=True),
+        'HOST': env('DB_HOST', 'localhost'),
+        'PORT': env('DB_PORT', '5432'),
     }
 }
 
@@ -149,7 +180,6 @@ LOCALE_PATHS = [
 ]
 
 USE_I18N = True
-USE_L10N = True
 USE_TZ = True
 
 
@@ -157,8 +187,8 @@ EMAIL_BACKEND = 'django.core.mail.backends.smtp.EmailBackend'
 EMAIL_HOST = 'smtp.gmail.com'
 EMAIL_PORT = 587
 EMAIL_USE_TLS = True
-EMAIL_HOST_USER = 'iqmathuzbekiston@gmail.com'
-EMAIL_HOST_PASSWORD = 'yjvncncczivycepn'  # Gmail app parolingiz
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', '')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', '')  # Gmail app paroli
 DEFAULT_FROM_EMAIL = EMAIL_HOST_USER
 
 
